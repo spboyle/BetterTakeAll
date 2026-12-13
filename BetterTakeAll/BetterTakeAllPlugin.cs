@@ -1,9 +1,9 @@
 using BepInEx;
 using BepInEx.Logging;
 using HarmonyLib;
-using System.Reflection;
 using System.Collections.Generic;
-using static ItemDrop;
+using System.Reflection;
+using System.Reflection.Emit;
 
 namespace BetterTakeAll
 {
@@ -21,39 +21,38 @@ namespace BetterTakeAll
             Harmony.CreateAndPatchAll(Assembly.GetExecutingAssembly());
         }
 
-        // MoveAll from source with just one change to calling a different AddItem method
         [HarmonyPatch(typeof(Inventory), "MoveAll")]
         public static class MoveAll_Patch
         {
-            private static bool Prefix(Inventory __instance, Inventory fromInventory)
+            // Replace only the first pass. Valheim owns retries, removal and change notifications.
+            private static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
             {
-                List<ItemDrop.ItemData> list = new List<ItemDrop.ItemData>(fromInventory.GetAllItems());
-                List<ItemDrop.ItemData> list2 = new List<ItemDrop.ItemData>();
-                foreach (ItemDrop.ItemData itemData in list)
+                var code = new List<CodeInstruction>(instructions);
+                var addAtPosition = AccessTools.Method(typeof(Inventory), "AddItem", new[]
                 {
-                    // Original code calls AddItem(itemData, itemData.m_stack, itemData.m_gridPos.x, itemData.m_gridPos.y)
-                    // We don't want to do that because that method prefers grid location over stackable inventory
-                    // Calling the overloaded AddItem that takes a vector prefers stacking first
-                    if (__instance.AddItem(itemData, new Vector2i(itemData.m_gridPos.x, itemData.m_gridPos.y)))
-                    {
-                        fromInventory.RemoveItem(itemData);
-                    }
-                    else
-                    {
-                        list2.Add(itemData);
-                    }
-                }
-                foreach (ItemDrop.ItemData itemData2 in list2)
+                    typeof(ItemDrop.ItemData), typeof(int), typeof(int), typeof(int), typeof(bool)
+                });
+                var calls = code.FindAll(instruction => addAtPosition != null && instruction.Calls(addAtPosition));
+                if (calls.Count != 1)
                 {
-                    if (__instance.AddItem(itemData2))
-                    {
-                        fromInventory.RemoveItem(itemData2);
-                    }
+                    logger.LogWarning("Unexpected Inventory.MoveAll implementation. Leaving Take All unchanged.");
+                    return code;
                 }
-                __instance.Changed();
-                fromInventory.Changed();
 
-                return false;
+                calls[0].opcode = OpCodes.Call;
+                calls[0].operand = AccessTools.Method(typeof(MoveAll_Patch), "AddStackFirst");
+                return code;
+            }
+
+            // Match the original call's stack, including the destination inventory.
+            private static bool AddStackFirst(Inventory destination, ItemDrop.ItemData item,
+                int amount, int x, int y, bool skipValidPositionCheck)
+            {
+                // The vector overload does not check bounds. Defer oversized chest slots to the retry pass.
+                if (x < 0 || y < 0 || x >= destination.GetWidth() || y >= destination.GetHeight())
+                    return false;
+
+                return destination.AddItem(item, new Vector2i(x, y));
             }
         }
     }
